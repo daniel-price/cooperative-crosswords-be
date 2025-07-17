@@ -6,6 +6,7 @@ use futures::future;
 use itertools::Itertools;
 use reqwest::header::{HeaderMap, HeaderValue};
 use scraper::Html;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
 use std::num::ParseIntError;
@@ -17,6 +18,7 @@ use crate::models::db_models::Crossword;
 use crate::models::errors::AppError;
 use crate::models::guardian::{
     GuardianCrossword, GuardianCrosswordData, GuardianDirection, GuardianEntry,
+    ObserverCrossword, ObserverCrosswordData, GuardianCreator, Dimensions,
 };
 use crate::services::crossword_db_actions::{get_crossword_nos_for_series, store_crosswords};
 use crate::services::util::to_human_readable_date;
@@ -24,9 +26,92 @@ use crate::DbPool;
 
 type InterimClue = (ClueId, Option<i64>, String);
 
-pub async fn scrape_crossword(series: &str, id: String) -> Result<GuardianCrossword, AppError> {
-    println!("Scraping {series} crossword: {id}",);
-    let url = format!("https://www.theguardian.com/crosswords/{}/{}", series, id);
+// Unified crossword type that can represent both Guardian and Observer crosswords
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedCrossword {
+    pub id: String,
+    pub number: i64,
+    pub name: String,
+    pub creator: Option<GuardianCreator>,
+    pub date: i64,
+    pub web_publication_date: i64,
+    pub entries: Vec<GuardianEntry>,
+    pub solution_available: bool,
+    pub date_solution_available: i64,
+    pub dimensions: Dimensions,
+    pub crossword_type: String,
+    pub pdf: Option<String>,
+}
+
+impl From<GuardianCrossword> for UnifiedCrossword {
+    fn from(crossword: GuardianCrossword) -> Self {
+        Self {
+            id: crossword.id,
+            number: crossword.number,
+            name: crossword.name,
+            creator: crossword.creator,
+            date: crossword.date,
+            web_publication_date: crossword.web_publication_date,
+            entries: crossword.entries,
+            solution_available: crossword.solution_available,
+            date_solution_available: crossword.date_solution_available,
+            dimensions: crossword.dimensions,
+            crossword_type: crossword.crossword_type,
+            pdf: crossword.pdf,
+        }
+    }
+}
+
+impl From<ObserverCrossword> for UnifiedCrossword {
+    fn from(crossword: ObserverCrossword) -> Self {
+        Self {
+            id: crossword.id,
+            number: crossword.number,
+            name: crossword.name,
+            creator: crossword.creator,
+            date: crossword.date,
+            web_publication_date: crossword.web_publication_date,
+            entries: crossword.entries,
+            solution_available: crossword.solution_available,
+            date_solution_available: crossword.date_solution_available,
+            dimensions: crossword.dimensions,
+            crossword_type: crossword.crossword_type,
+            pdf: crossword.pdf,
+        }
+    }
+}
+
+fn is_observer_series(series: &str) -> bool {
+    matches!(series, "speedy" | "everyman")
+}
+
+fn get_min_crossword_number(series: &str) -> i64 {
+    match series {
+        "speedy" => 1542,
+        "everyman" => 4097,
+        _ => 1, // Guardian series start from 1
+    }
+}
+
+fn get_crossword_url(series: &str, id: &str) -> String {
+    if is_observer_series(series) {
+        format!("https://www.observer.co.uk/crosswords/{}/{}", series, id)
+    } else {
+        format!("https://www.theguardian.com/crosswords/{}/{}", series, id)
+    }
+}
+
+fn get_series_url(series: &str, page: &i32) -> String {
+    if is_observer_series(series) {
+        format!("https://www.observer.co.uk/topics/{}?page={}", series, page)
+    } else {
+        format!("https://www.theguardian.com/crosswords/series/{series}?page={page}")
+    }
+}
+
+pub async fn scrape_crossword(series: &str, id: String) -> Result<UnifiedCrossword, AppError> {
+    let url = get_crossword_url(series, &id);
+    println!("Scraping {series} {id}, from url: {url}");
     let document = get_document(url).await?;
     let selector = scraper::Selector::parse("[name=CrosswordComponent]")?;
     let element = document.select(&selector).last();
@@ -36,12 +121,17 @@ pub async fn scrape_crossword(series: &str, id: String) -> Result<GuardianCrossw
                 .value()
                 .attr("props")
                 .map_or(Err("No attribute found".to_string()), Ok)?;
-            let result: GuardianCrosswordData = serde_json::from_str(json)?;
-            Ok(result.data)
+            
+            if is_observer_series(series) {
+                let result: ObserverCrosswordData = serde_json::from_str(json)?;
+                Ok(result.data.into())
+            } else {
+                let result: GuardianCrosswordData = serde_json::from_str(json)?;
+                Ok(result.data.into())
+            }
         }
         None => {
             println!("Failed to scrape {series} crossword: {id}",);
-
             Err(AppError::InternalServerError(
                 "No crossword found".to_string(),
             ))
@@ -80,24 +170,41 @@ async fn get_document(url: String) -> Result<Html, AppError> {
 }
 
 async fn get_recent_crossword_nos(series: &str, page: &i32) -> Result<Vec<i64>, AppError> {
-    let relative_url = format!("/crosswords/{}", series);
-    let url = format!("https://www.theguardian.com/crosswords/series/{series}?page={page}",);
+    let url = get_series_url(series, page);
+    println!("Getting recent crossword nos for {series} from url: {url}");
     let selector = scraper::Selector::parse("a")?;
     let document = get_document(url).await;
     match document {
         Ok(doc) => {
             let a = doc.select(&selector);
+            println!("Found {} crossword links", a.clone().count());
 
             let crossword_nos: Result<Vec<i64>, ParseIntError> = a
                 .map(|s| s.value().attr("href"))
                 .flatten()
                 .map(|s| s.to_string())
-                .filter(|url| url.starts_with(relative_url.as_str()) && !url.ends_with("#comments"))
+                .filter(|url| {
+                    if is_observer_series(series) {
+                        let series_url = format!("/article/{}-no-", series);
+                        println!("Checking if {url} contains {series_url}");
+                        url.contains(series_url.as_str())
+                    } else {
+                        let relative_url = format!("/crosswords/{}", series);
+                        url.starts_with(relative_url.as_str()) && !url.ends_with("#comments")
+                    }
+                })
                 .map(|url| {
-                    url.as_str()
-                        .replace(relative_url.as_str(), "")
-                        .replace("/", "")
-                        .parse::<i64>()
+                    if is_observer_series(series) {
+                        // Extract number from Observer URL format
+                        url.split("everyman-no-").last().unwrap_or("").parse::<i64>()
+                    } else {
+                        // Extract number from Guardian URL format
+                        let relative_url = format!("/crosswords/{}", series);
+                        url.as_str()
+                            .replace(relative_url.as_str(), "")
+                            .replace("/", "")
+                            .parse::<i64>()
+                    }
                 })
                 .collect();
 
@@ -116,24 +223,33 @@ pub async fn bulk_update_series(
     from_id: &i64,
     to_id: &i64,
 ) -> Result<String, AppError> {
+    let min_number = get_min_crossword_number(series);
+    let actual_from_id = std::cmp::max(*from_id, min_number);
+    let actual_to_id = std::cmp::max(*to_id, min_number);
+    
+    if actual_from_id != *from_id || actual_to_id != *to_id {
+        println!("Adjusted range for {} series: {}..{} -> {}..{}", 
+                 series, from_id, to_id, actual_from_id, actual_to_id);
+    }
+    
     let existing_crosswords_nos: Vec<i64> =
         get_crossword_nos_for_series(pool.clone(), series.to_string()).await?;
 
-    for id in *from_id..*to_id {
+    for id in actual_from_id..actual_to_id {
         if existing_crosswords_nos.contains(&id) {
             println!("Crossword {} already exists", id);
             continue;
         }
         let result = scrape_crossword(series, id.to_string()).await;
         match result {
-            Ok(guardian_crossword) => {
+            Ok(unified_crossword) => {
                 let crossword =
-                    serde_json::to_value(guardian_crossword.clone()).map(|json_value| Crossword {
+                    serde_json::to_value(unified_crossword.clone()).map(|json_value| Crossword {
                         id: Uuid::new_v4().to_string(),
                         series: series.to_string(),
-                        series_no: guardian_crossword.number,
+                        series_no: unified_crossword.number,
                         crossword_json: json_value,
-                        date: guardian_crossword.date,
+                        date: unified_crossword.date,
                     });
 
                 match crossword {
@@ -160,6 +276,7 @@ pub async fn update_crosswords(
     page: &i32,
 ) -> Result<String, AppError> {
     let new_crossword_nos: Vec<i64> = get_recent_crossword_nos(series, page).await?;
+    println!("Found {} new crosswords", new_crossword_nos.len());
     let existing_crosswords_nos: Vec<i64> =
         get_crossword_nos_for_series(pool.clone(), series.to_string()).await?;
 
@@ -171,13 +288,13 @@ pub async fn update_crosswords(
     )
     .await?
     .iter()
-    .map(|guardian_crossword| {
-        serde_json::to_value(guardian_crossword).map(|json_value| Crossword {
+    .map(|unified_crossword| {
+        serde_json::to_value(unified_crossword).map(|json_value| Crossword {
             id: Uuid::new_v4().to_string(),
             series: series.to_string(),
-            series_no: guardian_crossword.number,
+            series_no: unified_crossword.number,
             crossword_json: json_value,
-            date: guardian_crossword.date,
+            date: unified_crossword.date,
         })
     })
     .collect();
@@ -189,8 +306,8 @@ pub async fn update_crosswords(
     ))
 }
 
-pub fn guardian_to_crossword_dto(guardian_crossword: GuardianCrossword) -> CrosswordDto {
-    let (across, down): (Vec<GuardianEntry>, Vec<GuardianEntry>) = guardian_crossword
+pub fn unified_to_crossword_dto(unified_crossword: UnifiedCrossword) -> CrosswordDto {
+    let (across, down): (Vec<GuardianEntry>, Vec<GuardianEntry>) = unified_crossword
         .clone()
         .entries
         .into_iter()
@@ -207,14 +324,14 @@ pub fn guardian_to_crossword_dto(guardian_crossword: GuardianCrossword) -> Cross
             })
             .collect()
     }
-    let index_to_clue_items_and_letter: HashMap<i64, Vec<InterimClue>> = guardian_crossword
+    let index_to_clue_items_and_letter: HashMap<i64, Vec<InterimClue>> = unified_crossword
         .clone()
         .entries
         .iter()
-        .flat_map(|x| to_interim_clue(x.clone(), guardian_crossword.dimensions.cols))
+        .flat_map(|x| to_interim_clue(x.clone(), unified_crossword.dimensions.cols))
         .into_group_map();
 
-    let grid = (0..(guardian_crossword.dimensions.cols * guardian_crossword.dimensions.rows))
+    let grid = (0..(unified_crossword.dimensions.cols * unified_crossword.dimensions.rows))
         .map(|x| get_cell(index_to_clue_items_and_letter.get(&x)))
         .collect();
 
@@ -222,17 +339,22 @@ pub fn guardian_to_crossword_dto(guardian_crossword: GuardianCrossword) -> Cross
     let across_clues = to_clues(across, "across".to_string());
     clues.append(&mut across_clues.clone());
     CrosswordDto {
-        number_of_columns: guardian_crossword.dimensions.cols,
-        number_of_rows: guardian_crossword.dimensions.rows,
+        number_of_columns: unified_crossword.dimensions.cols,
+        number_of_rows: unified_crossword.dimensions.rows,
         cells: grid,
         clues,
-        series: guardian_crossword.crossword_type,
-        series_no: guardian_crossword.number.to_string(),
-        date: to_human_readable_date(guardian_crossword.date),
-        setter: guardian_crossword
+        series: unified_crossword.crossword_type,
+        series_no: unified_crossword.number.to_string(),
+        date: to_human_readable_date(unified_crossword.date),
+        setter: unified_crossword
             .creator
             .map_or("".to_string(), |c| c.name),
     }
+}
+
+// Keep the old function for backward compatibility
+pub fn guardian_to_crossword_dto(guardian_crossword: GuardianCrossword) -> CrosswordDto {
+    unified_to_crossword_dto(guardian_crossword.into())
 }
 
 fn to_interim_clue(entry: GuardianEntry, columns: i64) -> Vec<(i64, InterimClue)> {

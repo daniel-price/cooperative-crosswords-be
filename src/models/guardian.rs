@@ -9,7 +9,30 @@ pub struct GuardianCrosswordData {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ObserverCrosswordData {
+    pub data: ObserverCrossword,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GuardianCrossword {
+    pub id: String,
+    pub number: i64,
+    pub name: String,
+    pub creator: Option<GuardianCreator>,
+    pub date: i64,
+    pub web_publication_date: i64,
+    pub entries: Vec<GuardianEntry>,
+    pub solution_available: bool,
+    pub date_solution_available: i64,
+    pub dimensions: Dimensions,
+    pub crossword_type: String,
+    pub pdf: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObserverCrossword {
     pub id: String,
     pub number: i64,
     pub name: String,

@@ -9,9 +9,9 @@ use crate::models::api_models::{Clue, CrosswordDto, CrosswordMetadata};
 use crate::models::db_models::Crossword;
 use crate::models::errors::AppError;
 use crate::models::errors::AppError::InternalServerError;
-use crate::models::guardian::{GuardianCrossword, GuardianEntry};
+use crate::models::guardian::{GuardianCrossword, GuardianEntry, ObserverCrossword};
 use crate::schema::crossword::dsl::{crossword, crossword_json, date, id, series, series_no};
-use crate::services::crossword_service::guardian_to_crossword_dto;
+use crate::services::crossword_service::{guardian_to_crossword_dto, unified_to_crossword_dto, UnifiedCrossword};
 use crate::DbPool;
 
 pub async fn get_crossword_nos_for_series(
@@ -62,8 +62,10 @@ pub async fn get_crossword_for_series_and_number(
             .map_err(|_| AppError::CrosswordNotFound(series_no_for.clone()))
     })
     .await??;
-    let guardian_crossword: GuardianCrossword = serde_json::from_value(result)?;
-    Ok(guardian_to_crossword_dto(guardian_crossword))
+    
+    // Try to deserialize as UnifiedCrossword first (which handles both Guardian and Observer)
+    let unified_crossword: UnifiedCrossword = serde_json::from_value(result)?;
+    Ok(unified_to_crossword_dto(unified_crossword))
 }
 
 pub async fn store_crosswords(
