@@ -536,6 +536,7 @@ dependencies = [
  "futures",
  "itertools",
  "r2d2",
+ "regex",
  "reqwest",
  "scraper",
  "serde",

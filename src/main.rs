@@ -98,7 +98,7 @@ async fn update_all_crosswords_internal(pool: Data<DbPool>) -> bool {
             Ok(_) => println!("Updated crosswords for series: {:#?}", series),
             Err(error) => {
                 success = false;
-                println!("Error updating crosswords for series: {:#?}", error)
+                println!("Error updating crosswords for {series} series: {:#?}", error)
             }
         }
     }
