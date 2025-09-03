@@ -33,7 +33,7 @@ async fn main() -> std::io::Result<()> {
     dotenv::dotenv().ok();
     let pool = initialize_db_pool();
     let server = MoveServer::new(pool.clone()).start();
-    
+
     // Update all crosswords on startup
     let pool_clone = pool.clone();
     tokio::spawn(async move {
@@ -44,7 +44,7 @@ async fn main() -> std::io::Result<()> {
             println!("Some errors occurred while updating crosswords on startup");
         }
     });
-    
+
     HttpServer::new(move || {
         App::new()
             .wrap(Cors::default().allow_any_method().allow_any_origin())
@@ -98,7 +98,10 @@ async fn update_all_crosswords_internal(pool: Data<DbPool>) -> bool {
             Ok(_) => println!("Updated crosswords for series: {:#?}", series),
             Err(error) => {
                 success = false;
-                println!("Error updating crosswords for {series} series: {:#?}", error)
+                println!(
+                    "Error updating crosswords for {series} series: {:#?}",
+                    error
+                )
             }
         }
     }
@@ -129,6 +132,7 @@ async fn update_crosswords(pool: Data<DbPool>, path: Path<(String,)>) -> impl Re
 
 #[get("/crossword/{series}/{seriesNo}")]
 async fn get_crossword_data(pool: Data<DbPool>, path: Path<(String, String)>) -> impl Responder {
+    println!("Received request for crossword: {:#?}", path);
     let params = path.into_inner();
     let series = params.0;
     let series_no = params.1;
@@ -138,7 +142,10 @@ async fn get_crossword_data(pool: Data<DbPool>, path: Path<(String, String)>) ->
             HttpResponse::BadRequest().body("Couldn't parse crossword to a string"),
             |x| HttpResponse::Ok().body(x),
         ),
-        Err(error) => build_error_response(error),
+        Err(error) => {
+            println!("Error getting crossword {:#?}", error);
+            build_error_response(error)
+        }
     }
 }
 

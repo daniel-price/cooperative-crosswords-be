@@ -17,8 +17,8 @@ use crate::models::api_models::{Cell, Clue, ClueId, CrosswordDto, Direction};
 use crate::models::db_models::Crossword;
 use crate::models::errors::AppError;
 use crate::models::guardian::{
-    GuardianCrossword, GuardianCrosswordData, GuardianDirection, GuardianEntry,
-    ObserverCrossword, GuardianCreator, Dimensions, Position, SeparatorLocations,
+    Dimensions, GuardianCreator, GuardianCrossword, GuardianCrosswordData, GuardianDirection,
+    GuardianEntry, ObserverCrossword,
 };
 use crate::services::crossword_db_actions::{get_crossword_nos_for_series, store_crosswords};
 use crate::services::util::to_human_readable_date;
@@ -96,7 +96,10 @@ fn get_min_crossword_number(series: &str) -> i64 {
 
 fn get_crossword_url(series: &str, id: &str) -> String {
     if is_observer_series(series) {
-        format!("https://www.observer.co.uk/crosswords/{}/{}", series, id)
+        format!(
+            "https://www.observer.co.uk/puzzles/{}/article/{}-no-{}",
+            series, series, id
+        )
     } else {
         format!("https://www.theguardian.com/crosswords/{}/{}", series, id)
     }
@@ -114,13 +117,16 @@ pub async fn scrape_crossword(series: &str, id: String) -> Result<UnifiedCrosswo
     let url = get_crossword_url(series, &id);
     println!("Scraping {series} {id}, from url: {url}");
     let document = get_document(url).await?;
-    
-    if is_observer_series(series) {
-        // For Observer crosswords, we'll create a minimal structure since we can't get full data
-        create_observer_crossword_stub(&document, &id)
+    print!("Document: {:#?}", document);
+
+    let crossword = if is_observer_series(series) {
+        scrape_observer_crossword(&document, &id)
     } else {
         scrape_guardian_crossword(&document, &id)
-    }
+    };
+
+    println!("Crossword: {:#?}", crossword);
+    crossword
 }
 
 fn scrape_guardian_crossword(document: &Html, id: &str) -> Result<UnifiedCrossword, AppError> {
@@ -132,7 +138,7 @@ fn scrape_guardian_crossword(document: &Html, id: &str) -> Result<UnifiedCrosswo
                 .value()
                 .attr("props")
                 .map_or(Err("No attribute found".to_string()), Ok)?;
-            
+
             let result: GuardianCrosswordData = serde_json::from_str(json)?;
             Ok(result.data.into())
         }
@@ -145,107 +151,8 @@ fn scrape_guardian_crossword(document: &Html, id: &str) -> Result<UnifiedCrosswo
     }
 }
 
-fn create_observer_crossword_stub(document: &Html, id: &str) -> Result<UnifiedCrossword, AppError> {
-    // Extract basic metadata from the page
-    let metadata = extract_observer_metadata(document, id)?;
-    
-    // Create a minimal crossword structure
-    // Note: This won't have the full grid or solutions, but it will allow the system to work
-    let entries = vec![
-        GuardianEntry {
-            id: "placeholder-1".to_string(),
-            number: 1,
-            human_number: "1".to_string(),
-            clue: "Observer crossword - full data not available".to_string(),
-            direction: GuardianDirection::Across,
-            length: 5,
-            group: vec![],
-            position: Position { x: 0, y: 0 },
-            separator_locations: SeparatorLocations { field: vec![] },
-            solution: None,
-        }
-    ];
-    
-    Ok(UnifiedCrossword {
-        id: metadata.id,
-        number: metadata.number,
-        name: metadata.name,
-        creator: metadata.creator,
-        date: metadata.date,
-        web_publication_date: metadata.web_publication_date,
-        entries,
-        solution_available: metadata.solution_available,
-        date_solution_available: metadata.date_solution_available,
-        dimensions: Dimensions { cols: 15, rows: 15 }, // Default Observer dimensions
-        crossword_type: metadata.crossword_type,
-        pdf: metadata.pdf,
-    })
-}
-
-fn extract_observer_metadata(document: &Html, id: &str) -> Result<ObserverMetadata, AppError> {
-    // Try to extract metadata from various possible locations
-    let mut title = String::new();
-    
-    // Try footer title first
-    let footer_selector = scraper::Selector::parse(".footer-title")?;
-    if let Some(footer_element) = document.select(&footer_selector).next() {
-        if let Some(text) = footer_element.text().next() {
-            title = text.to_string();
-        }
-    }
-    
-    // If no footer title, try page title
-    if title.is_empty() {
-        let title_selector = scraper::Selector::parse("title")?;
-        if let Some(title_element) = document.select(&title_selector).next() {
-            if let Some(text) = title_element.text().next() {
-                title = text.to_string();
-            }
-        }
-    }
-    
-    // If still no title, use a default
-    if title.is_empty() {
-        title = format!("Observer Crossword {}", id);
-    }
-    
-    // Parse title like "Everyman 4,108 (13 July)" or use defaults
-    let (name, number, date) = parse_observer_title(&title).unwrap_or((
-        "Observer".to_string(),
-        id.parse::<i64>().unwrap_or(0),
-        chrono::Utc::now().timestamp(),
-    ));
-    
-    Ok(ObserverMetadata {
-        id: id.to_string(),
-        number,
-        name,
-        creator: None,
-        date,
-        web_publication_date: date,
-        solution_available: false,
-        date_solution_available: 0,
-        crossword_type: "everyman".to_string(),
-        pdf: None,
-    })
-}
-
-fn parse_observer_title(title: &str) -> Result<(String, i64, i64), AppError> {
-    // Parse title like "Everyman 4,108 (13 July)"
-    let parts: Vec<&str> = title.split_whitespace().collect();
-    if parts.len() >= 2 {
-        let name = parts[0].to_string();
-        let number_str = parts[1].replace(",", "");
-        let number = number_str.parse::<i64>()
-            .map_err(|_| AppError::InternalServerError(format!("Could not parse number from: {}", number_str)))?;
-        
-        // For now, use current timestamp as date
-        let date = chrono::Utc::now().timestamp();
-        
-        Ok((name, number, date))
-    } else {
-        Err(AppError::InternalServerError(format!("Could not parse title: {}", title)))
-    }
+fn scrape_observer_crossword(document: &Html, id: &str) -> Result<UnifiedCrossword, AppError> {
+    todo!("Not implemented");
 }
 
 #[derive(Debug)]
@@ -318,18 +225,21 @@ async fn get_recent_crossword_nos(series: &str, page: &i32) -> Result<Vec<i64>, 
                 })
                 .map(|url| {
                     if is_observer_series(series) {
-                        // Extract number from Observer URL format /puzzles/speedy/article/speedy-no-1553 -> 1553
-                        let re = Regex::new(r"speedy-no-(\d+)").unwrap();
-                        let number = re.captures(&url)
+                        // Extract number from Observer URL format /puzzles/everyman/article/everyman-no-4100 -> 4100
+                        let pattern = format!(r"{}-no-(\d+)", series);
+                        let re = Regex::new(&pattern).unwrap();
+                        let number = re
+                            .captures(&url)
                             .and_then(|caps| caps.get(1))
                             .and_then(|m| m.as_str().parse::<i64>().ok());
-                    
-                        println!("Number: {:?}", number);
+
+                        println!("URL: {}, Pattern: {}, Number: {:?}", url, pattern, number);
                         number.unwrap_or(0)
                     } else {
                         // Extract number from Guardian URL format
                         let relative_url = format!("/crosswords/{}", series);
-                        let number = url.as_str()
+                        let number = url
+                            .as_str()
                             .replace(relative_url.as_str(), "")
                             .replace("/", "");
                         println!("Number: {}", number);
@@ -356,12 +266,14 @@ pub async fn bulk_update_series(
     let min_number = get_min_crossword_number(series);
     let actual_from_id = std::cmp::max(*from_id, min_number);
     let actual_to_id = std::cmp::max(*to_id, min_number);
-    
+
     if actual_from_id != *from_id || actual_to_id != *to_id {
-        println!("Adjusted range for {} series: {}..{} -> {}..{}", 
-                 series, from_id, to_id, actual_from_id, actual_to_id);
+        println!(
+            "Adjusted range for {} series: {}..{} -> {}..{}",
+            series, from_id, to_id, actual_from_id, actual_to_id
+        );
     }
-    
+
     let existing_crosswords_nos: Vec<i64> =
         get_crossword_nos_for_series(pool.clone(), series.to_string()).await?;
 
@@ -410,15 +322,22 @@ pub async fn update_crosswords(
     let existing_crosswords_nos: Vec<i64> =
         get_crossword_nos_for_series(pool.clone(), series.to_string()).await?;
 
+    let new_crosswords_ids = new_crossword_nos
+        .iter()
+        .filter(|crossword_id| !existing_crosswords_nos.contains(crossword_id));
+
+    println!("New crosswords ids: {:#?}", new_crosswords_ids);
+
     let new_crosswords: Result<Vec<Crossword>, serde_json::Error> = future::try_join_all(
-        new_crossword_nos
-            .iter()
-            .filter(|crossword_id| !existing_crosswords_nos.contains(crossword_id))
-            .map(|crossword_id| scrape_crossword(series, crossword_id.to_string())),
+        new_crosswords_ids.map(|crossword_id| scrape_crossword(series, crossword_id.to_string())),
     )
     .await?
     .iter()
     .map(|unified_crossword| {
+        println!(
+            "Scraped Unified crossword number: {}",
+            unified_crossword.number
+        );
         serde_json::to_value(unified_crossword).map(|json_value| Crossword {
             id: Uuid::new_v4().to_string(),
             series: series.to_string(),
@@ -476,9 +395,7 @@ pub fn unified_to_crossword_dto(unified_crossword: UnifiedCrossword) -> Crosswor
         series: unified_crossword.crossword_type,
         series_no: unified_crossword.number.to_string(),
         date: to_human_readable_date(unified_crossword.date),
-        setter: unified_crossword
-            .creator
-            .map_or("".to_string(), |c| c.name),
+        setter: unified_crossword.creator.map_or("".to_string(), |c| c.name),
     }
 }
 
