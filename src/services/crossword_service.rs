@@ -21,6 +21,7 @@ use crate::models::guardian::{
     GuardianEntry, ObserverCrossword,
 };
 use crate::services::crossword_db_actions::{get_crossword_nos_for_series, store_crosswords};
+use crate::services::observer_crossword_service::scrape_observer_crossword;
 use crate::services::util::to_human_readable_date;
 use crate::DbPool;
 use regex::Regex;
@@ -29,6 +30,7 @@ type InterimClue = (ClueId, Option<i64>, String);
 
 // Unified crossword type that can represent both Guardian and Observer crosswords
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq)]
 pub struct UnifiedCrossword {
     pub id: String,
     pub number: i64,
@@ -149,10 +151,6 @@ fn scrape_guardian_crossword(document: &Html, id: &str) -> Result<UnifiedCrosswo
             ))
         }
     }
-}
-
-fn scrape_observer_crossword(document: &Html, id: &str) -> Result<UnifiedCrossword, AppError> {
-    todo!("Not implemented");
 }
 
 #[derive(Debug)]
